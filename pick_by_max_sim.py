@@ -8,7 +8,11 @@ then evaluate accuracy overall, under similarity thresholds, and per-bin.
 New:
 - --bins / --bin-edges to compute per-bin accuracy and counts.
 - Outputs:
-    bin_summary.csv, bin_accuracy.png, bin_counts.png
+    accuracy_plot.png,
+    bin_summary.csv,
+    bin_accuracy.png,
+    bin_counts.png
+(Additionally writes predictions.csv and summary.csv. A diagnostic bin_nan_rows.csv is saved silently.)
 """
 
 import argparse
@@ -31,7 +35,7 @@ def parse_args():
     ap.add_argument("--first", required=True, help="Path to first CSV (best methods per question).")
     ap.add_argument("--second", required=True, help="Path to second CSV (pairwise similarities).")
     ap.add_argument("--out-dir", required=True, help="Directory to write outputs.")
-    ap.add_argument("--thresholds", default="0.0,0.5,0.6,0.7,0.8,0.9",
+    ap.add_argument("--thresholds", default="0.0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9",
                     help="Comma-separated similarity thresholds for >= filtering.")
     # --- new binning options ---
     ap.add_argument("--bins", type=int, default=10,
@@ -153,7 +157,7 @@ def compute_bin_summary(df_pred: pd.DataFrame, bins: int, bin_edges_arg: Optiona
     cats = pd.cut(
         df["top_sim"].astype(float),
         bins=edges,
-        right=False,               # [left, right)
+        right=True,                # include right edge: last bin is (left, right]
         include_lowest=True
     )
     df["sim_bin"] = cats
@@ -294,6 +298,38 @@ def main():
 
     bin_cnt_plot = os.path.join(args.out_dir, "bin_counts.png")
     plot_bin_counts(df_bins, bin_cnt_plot)
+
+    # --- Silent diagnostic: which rows became NaN bins (if any) ---
+    df_tmp = df_pred.dropna(subset=["top_sim"]).copy()
+    custom_edges = parse_bin_edges_arg(args.bin_edges)
+    if custom_edges is not None:
+        edges = custom_edges
+    else:
+        if not df_tmp.empty:
+            smin = float(df_tmp["top_sim"].min())
+            smax = float(df_tmp["top_sim"].max())
+            if smin == smax:
+                smin -= 1e-6
+                smax += 1e-6
+            edges = np.linspace(smin, smax, args.bins + 1)
+        else:
+            edges = np.array([0.0, 1.0], dtype=float)  # fallback, unused if empty
+
+    if not df_tmp.empty:
+        cats_diag = pd.cut(
+            df_tmp["top_sim"].astype(float),
+            bins=edges,
+            right=True,           # include right edge
+            include_lowest=True
+        )
+        mask_nan = cats_diag.isna()
+        df_nan = df_tmp.loc[mask_nan, ["dataset", "index_in_dataset", "q", "top_sim", "top_neighbor_q"]].copy()
+        if edges.size >= 2:
+            df_nan["last_edge_minus_one"] = edges[-2]
+            df_nan["last_edge"] = edges[-1]
+        nan_out = os.path.join(args.out_dir, "bin_nan_rows.csv")
+        df_nan.to_csv(nan_out, index=False)
+        # no prints (silent)
 
     print("Wrote:")
     print(f"  {pred_path}")

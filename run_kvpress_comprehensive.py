@@ -27,10 +27,9 @@ from kvpress import (
     DuoAttentionPress,
     SnapKVPress,
     KnormPress,
-    ObservedAttentionPress,
     ThinKPress,
     SimLayerKVPress,
-    FinchPress,
+    KeyDiffPress,
 )
 
 MAX_Q = 43
@@ -72,17 +71,20 @@ def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 
 
-# def build_prompt(context: str, question: str) -> str:
-#     ctx = (context or "").strip()
-#     q = (question or "").strip()
-#     return (
-#         "You are a precise assistant. Use only the provided context to answer the question.\n"
-#         "Output only the answer itself — no notes, explanations, or repeated words.\n"
-#         "If the context does not include the answer, respond exactly with 'UNKNOWN'.\n\n"
-#         f"Context:\n{ctx}\n\n"
-#         f"Question: {q}\n\n"
-#         "Answer:"
-#     )
+def build_prompt(context: str, question: str) -> str:
+    ctx = (context or "").strip()
+    q = (question or "").strip()
+    context = (
+        "You are a precise assistant. Use only the provided context to answer the question.\n"
+        "Output only the answer itself — no notes, explanations, or repeated words.\n"
+        "If the context does not include the answer, respond exactly with 'UNKNOWN'.\n\n"
+        f"Context:\n{ctx}\n\n"
+    )
+    question = (
+        f"Question: {q}\n\n"
+        "Answer:"
+    )
+    return context, question
 
 
 def _dtype_from_str(s: Optional[str]):
@@ -139,7 +141,7 @@ def mk_kvpress_pipe(model: str, torch_dtype: Optional[str], device: Union[int, s
         model=model,
         torch_dtype=dtype,
         device=device,          # e.g., 0, 1, "cuda:0", or -1 for CPU
-        model_kwargs={"attn_implementation": "eager"},  # uncomment if needed
+        # (removed eager mode tweak)
     )
     return GenPipe(p)
 
@@ -327,7 +329,7 @@ def main():
         type=str,
         default="kvzip0,duo,kvzip",
         help=("Comma-separated press keys to run. Supported: "
-              "kvzip0,kvzip,duo,snapkv,knorm,observed,think,simlayerkv,finch")
+              "kvzip0,kvzip,duo,snapkv,knorm,think,simlayerkv,keydiff")
     )
 
     # Per-press rate strings (empty disables that press unless it's kvzip0)
@@ -335,10 +337,9 @@ def main():
     ap.add_argument("--rates-duo", type=str, default="0.75,0.50,0.25")
     ap.add_argument("--rates-snapkv", type=str, default="0.7,0.5,0.3")
     ap.add_argument("--rates-knorm", type=str, default="0.3")
-    ap.add_argument("--rates-observed", type=str, default="0.3")
     ap.add_argument("--rates-think", type=str, default="0.3")
     ap.add_argument("--rates-simlayerkv", type=str, default="0.9,0.6,0.3")  # used when simlayerkv is selected
-    ap.add_argument("--rates-finch", type=str, default="0.3")
+    ap.add_argument("--rates-keydiff", type=str, default="0.3")  # NEW: KeyDiffPress rates
     # kvzip0 ignores provided rates and always runs with [0.0]
 
     ap.add_argument("--max-rows", type=int, default=0, help="If >0, limit number of input rows processed.")
@@ -349,7 +350,7 @@ def main():
 
     # Normalize selection
     requested = [x.strip().lower() for x in args.use.split(",") if x.strip()]
-    supported = {"kvzip0","kvzip","duo","snapkv","knorm","observed","think","simlayerkv","finch"}
+    supported = {"kvzip0","kvzip","duo","snapkv","knorm","think","simlayerkv","keydiff"}
     for x in requested:
         if x not in supported:
             raise ValueError(f"Unknown press key '{x}'. Supported: {sorted(supported)}")
@@ -384,11 +385,6 @@ def main():
         if not rs:
             raise ValueError("knorm selected but --rates-knorm is empty.")
         selections["knorm"] = rs
-    if "observed" in requested:
-        rs = _parse_rates(args.rates_observed)
-        if not rs:
-            raise ValueError("observed selected but --rates-observed is empty.")
-        selections["observed"] = rs
     if "think" in requested:
         rs = _parse_rates(args.rates_think)
         if not rs:
@@ -399,11 +395,11 @@ def main():
         if not rs:
             raise ValueError("simlayerkv selected but --rates-simlayerkv is empty.")
         selections["simlayerkv"] = rs
-    if "finch" in requested:
-        rs = _parse_rates(args.rates_finch)
+    if "keydiff" in requested:
+        rs = _parse_rates(args.rates_keydiff)
         if not rs:
-            raise ValueError("finch selected but --rates-finch is empty.")
-        selections["finch"] = rs
+            raise ValueError("keydiff selected but --rates-keydiff is empty.")
+        selections["keydiff"] = rs
 
     # Load input
     df_in = pd.read_csv(args.in_csv)
@@ -450,14 +446,12 @@ def main():
             return SnapKVPress(compression_ratio=rate)
         if name == "knorm":
             return KnormPress(compression_ratio=rate)
-        if name == "observed":
-            return ObservedAttentionPress(compression_ratio=rate)
         if name == "think":
             return ThinKPress(key_channel_compression_ratio=2 * rate)
         if name == "simlayerkv":
             return SimLayerKVPress(lazy_threshold=rate)
-        if name == "finch":
-            return FinchPress(compression_ratio=rate)
+        if name == "keydiff":
+            return KeyDiffPress(compression_ratio=rate)
         raise ValueError(f"Unhandled press name: {name}")
 
     # Pre-instantiate all presses (one per (name, rate))
@@ -492,36 +486,6 @@ def main():
         name, r = pair
         print(f"[PIN ] {name}@{r} → pipe#{pair_to_pipeidx[pair]} ({pipe_descr[pair_to_pipeidx[pair]]})",
               file=sys.stderr)
-
-    # === Finch isolated pipelines (ONLY for Finch) to avoid mutating shared ones ===
-    finch_pipe_override: Dict[Tuple[str, float], GenPipe] = {}
-    if "finch" in requested:
-        def _device_from_descr(descr: str) -> Union[int, str]:
-            if descr == "cpu":
-                return -1
-            if descr.startswith("cuda:"):
-                try:
-                    return int(descr.split(":")[1])
-                except Exception:
-                    pass
-            return descr  # fallback
-
-        for (name, rate), press in press_map.items():
-            if name != "finch":
-                continue
-            pipe_idx = pair_to_pipeidx[(name, rate)]
-            descr = pipe_descr[pipe_idx]
-            device = _device_from_descr(descr)
-            # Build a dedicated pipeline on the same device, update only this pipeline
-            finch_pipe = mk_kvpress_pipe(args.model, args.torch_dtype, device=device)
-            try:
-                press.update_model_and_tokenizer(finch_pipe.pipe.model, finch_pipe.pipe.tokenizer)
-                print(f"[{_now()}] [FINCH] tokenizer/model updated on dedicated {descr} for finch@{rate}",
-                      file=sys.stderr)
-            except Exception as e:
-                print(f"[{_now()}] [FINCH][WARN] tokenizer/model update failed on {descr}: {e}", file=sys.stderr)
-            finch_pipe_override[(name, rate)] = finch_pipe
-    # === end Finch isolation ===
 
     # Thread pool sized to keep GPUs busy without flooding
     total_pairs = sum(len(rates) for rates in selections.values())
@@ -571,27 +535,47 @@ def main():
                             df.at[ridx, f"{tag}_answer{qi}"] = ""
                     continue
 
-                # prompt = build_prompt(context, question)
+                context_prompt, question_prompt = build_prompt(context, question)
 
                 for name, rates in selections.items():
                     for r in rates:
                         press = press_map[(name, r)]
                         pipe_idx = pair_to_pipeidx[(name, r)]
-                        # Use Finch's dedicated pipeline if present; else the shared one.
-                        bound_pipe = finch_pipe_override.get((name, r), genpipes[pipe_idx])
+                        bound_pipe = genpipes[pipe_idx]
 
                         if name == "duo":
-                            futures.append(exec_pool.submit(
-                                generate_duo_with_ratio, bound_pipe, context, question, press, args.temperature
-                            ))
+                            futures.append(
+                                exec_pool.submit(
+                                    generate_duo_with_ratio,
+                                    bound_pipe,
+                                    context_prompt,
+                                    question_prompt,
+                                    press,
+                                    args.temperature,
+                                )
+                            )
                         elif name == "simlayerkv":
-                            futures.append(exec_pool.submit(
-                                generate_press_with_ratio, bound_pipe, context, question, press, args.temperature
-                            ))
+                            futures.append(
+                                exec_pool.submit(
+                                    generate_press_with_ratio,
+                                    bound_pipe,
+                                    context_prompt,
+                                    question_prompt,
+                                    press,
+                                    args.temperature,
+                                )
+                            )
                         else:
-                            futures.append(exec_pool.submit(
-                                generate_with_press, bound_pipe, context, question, press, args.temperature
-                            ))
+                            futures.append(
+                                exec_pool.submit(
+                                    generate_with_press,
+                                    bound_pipe,
+                                    context_prompt,
+                                    question_prompt,
+                                    press,
+                                    args.temperature,
+                                )
+                            )
                         meta.append((name, r, qi))
 
             # Prepare Duo ratio accumulators for this row
@@ -630,6 +614,7 @@ def main():
                 row_vals["dataset"] = ds
                 row_vals["index_in_dataset"] = idx_in_ds
 
+                import math
                 for r in duo_rates_list:
                     tag_prefix = f"duo_{_rate_tag(r)}_ratio"
                     ratios = duo_ratio_map.get(r, [])
@@ -651,6 +636,7 @@ def main():
                 row_vals["dataset"] = ds
                 row_vals["index_in_dataset"] = idx_in_ds
 
+                import math
                 for r in sim_rates_list:
                     tag_prefix = f"simlayerkv_{_rate_tag(r)}_ratio"
                     ratios = sim_ratio_map.get(r, [])
